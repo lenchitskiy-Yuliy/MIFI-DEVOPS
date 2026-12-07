@@ -1,0 +1,84 @@
+---
+- name: Deploy the calculator
+  hosts: servers
+  gather_facts: false
+  vars:
+    calculator_image: "{{ lookup('ansible.builtin.env', 'DEPLOY_IMAGE') }}"
+  tasks:
+    - name: Require an immutable GHCR reference
+      ansible.builtin.assert:
+        that:
+          - calculator_image is match('^ghcr\.io/[a-z0-9_./-]+@sha256:[0-9a-f]{64}$')
+
+    - name: Check whether the image is already on the server
+      community.docker.docker_image_info:
+        name: "{{ calculator_image }}"
+      register: local_image
+
+    - name: Fetch the image from GHCR if missing
+      when: local_image.images | length == 0
+      block:
+        - name: Create temporary Docker configuration directory
+          ansible.builtin.tempfile:
+            state: directory
+          register: docker_config
+
+        - name: Authenticate to GHCR
+          ansible.builtin.command:
+            argv:
+              - docker
+              - --config
+              - "{{ docker_config.path }}"
+              - login
+              - ghcr.io
+              - --username
+              - "{{ lookup('ansible.builtin.env', 'REGISTRY_USER') }}"
+              - --password-stdin
+            stdin: "{{ lookup('ansible.builtin.env', 'REGISTRY_TOKEN') }}"
+          no_log: true
+
+        - name: Pull the published image by digest
+          ansible.builtin.command:
+            argv:
+              - docker
+              - --config
+              - "{{ docker_config.path }}"
+              - pull
+              - "{{ calculator_image }}"
+      always:
+        - name: Remove temporary Docker configuration
+          ansible.builtin.file:
+            path: "{{ docker_config.path }}"
+            state: absent
+          when: docker_config is defined and docker_config.path is defined
+
+    - name: Start the calculator HTTP container
+      community.docker.docker_container:
+        name: mifi-calculator
+        image: "{{ calculator_image }}"
+        pull: never
+        command: ["--http"]
+        state: started
+        restart_policy: unless-stopped
+        published_ports:
+          - "127.0.0.1:8080:8080"
+
+    - name: Verify the calculation over HTTP on the remote host
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8080/calculate
+        method: POST
+        headers:
+          Content-Type: text/plain
+        body: "2 + 3 * 4 S"
+        status_code: 200
+        return_content: true
+        timeout: 3
+        use_proxy: false
+      register: http_result
+      retries: 10
+      delay: 2
+      until: http_result.status == 200 and http_result.content == "5.0\n20.0\n"
+
+    - name: Show the verified result
+      ansible.builtin.debug:
+        msg: "HTTP {{ http_result.status }}: {{ http_result.content.splitlines() | join(', ') }}"

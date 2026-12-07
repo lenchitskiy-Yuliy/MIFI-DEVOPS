@@ -14,60 +14,111 @@ defaults:
     shell: bash
 
 jobs:
-  build:
-    name: Build Docker image
+  sast:
+    name: SAST (Semgrep)
     runs-on: ubuntu-latest
-    outputs:
-      image: ${{ steps.tag.outputs.image }}
-
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Set image tag
-        id: tag
-        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
 
-      - name: Build and export image
-        env:
-          IMAGE: ${{ steps.tag.outputs.image }}
+      - name: Scan Java source
         run: |
-          docker build \
-            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            --tag "$IMAGE" .
-          docker save --output calculator-image.tar "$IMAGE"
+          python -m pip install 'semgrep==1.188.0'
+          semgrep scan --config p/java --metrics=off --strict --error \
+            --json-output semgrep.json src/main/java
 
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: calculator-image
-          path: calculator-image.tar
-          if-no-files-found: error
-          compression-level: 1
+          name: semgrep-report
+          path: semgrep.json
           overwrite: true
-          retention-days: 7
 
-      - name: Extract executable JAR
-        env:
-          IMAGE: ${{ steps.tag.outputs.image }}
-        run: |
-          container=$(docker create "$IMAGE")
-          trap 'docker rm "$container"' EXIT
-          docker cp "$container:/app/app.jar" calculator-1.0.0.jar
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: calculator-jar
-          path: calculator-1.0.0.jar
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 7
-
-  test:
-    name: Run unit and container tests
-    needs: build
+  sca:
+    name: SCA (CycloneDX and Trivy)
     runs-on: ubuntu-latest
-
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: temurin
+          cache: maven
+
+      - name: Resolve direct and transitive Maven dependencies
+        run: |
+          mvn -B org.cyclonedx:cyclonedx-maven-plugin:2.9.3:makeBom -DincludeTestScope=true
+          jq -e 'any(.components[]; (.purl // "") | startswith("pkg:maven/"))' target/bom.json
+
+      - name: Scan the dependency inventory
+        run: |
+          docker run --rm -v "$PWD/target:/scan:ro" aquasec/trivy:0.68.2 \
+            sbom --scanners vuln --list-all-pkgs --format json /scan/bom.json > target/trivy.json
+          jq -e --slurpfile bom target/bom.json '
+            [.Results[]?.Packages[]? | "\(.Name)@\(.Version)"] as $scanned |
+            [$bom[0].components[] | select((.purl // "") | startswith("pkg:maven/")) |
+             "\(.group):\(.name)@\(.version)"] - $scanned == []
+          ' target/trivy.json
+          jq '.Results[]?.Vulnerabilities[]? | {VulnerabilityID, PkgName, Severity}' target/trivy.json
+          jq -e 'all(.Results[]?.Vulnerabilities[]?; .Severity != "HIGH" and .Severity != "CRITICAL")' target/trivy.json
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dependency-scan
+          path: |
+            target/bom.json
+            target/trivy.json
+          overwrite: true
+
+  secrets:
+    name: Secret scanning (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Scan Git history and redact findings
+        run: |
+          reports=$(mktemp -d)
+          trap 'rm -rf "$reports"' EXIT
+          status=0
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -v "$PWD:/repo:ro" -v "$reports:/reports" ghcr.io/gitleaks/gitleaks:v8.30.1 \
+            git --log-opts=--all --redact=100 --report-format json \
+            --report-path /reports/gitleaks.json /repo || status=$?
+          if [[ -s "$reports/gitleaks.json" ]]; then
+            jq '( . // [] ) | map({RuleID, File, StartLine, Commit})' \
+              "$reports/gitleaks.json" > gitleaks.json
+          elif (( status == 0 )); then
+            printf '[]\n' > gitleaks.json
+          fi
+          exit "$status"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gitleaks-report
+          path: gitleaks.json
+          overwrite: true
+
+  unit:
+    name: Unit tests (JUnit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-java@v4
         with:
@@ -81,33 +132,80 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: test-reports
+          name: unit-tests
           path: target/surefire-reports/
           overwrite: true
-          retention-days: 5
 
-      - uses: actions/download-artifact@v4
+  build:
+    name: Build Docker image and run E2E
+    needs: [sast, sca, secrets, unit]
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.tag.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set image tag
+        id: tag
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Build image
+        env:
+          IMAGE: ${{ steps.tag.outputs.image }}
+        run: |
+          docker build \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --tag "$IMAGE" .
+
+      - name: Check HTTP calculation inside the image
+        env:
+          IMAGE: ${{ steps.tag.outputs.image }}
+        run: bash tests/e2e/calculator.sh "$IMAGE" 2>&1 | tee e2e.log
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-report
+          path: e2e.log
+          overwrite: true
+
+      - name: Export tested image and executable JAR
+        env:
+          IMAGE: ${{ steps.tag.outputs.image }}
+        run: |
+          docker save --output calculator-image.tar "$IMAGE"
+          container=$(docker create "$IMAGE")
+          trap 'docker rm "$container"' EXIT
+          docker cp "$container:/app/app.jar" calculator-1.0.0.jar
+
+      - uses: actions/upload-artifact@v4
         with:
           name: calculator-image
+          path: calculator-image.tar
+          if-no-files-found: error
+          compression-level: 1
+          overwrite: true
+          retention-days: 7
 
-      - name: Run calculator from built image
-        env:
-          IMAGE: ${{ needs.build.outputs.image }}
-        run: |
-          docker load --input calculator-image.tar
-          result=$(printf '%s\n' '2 + 3 * 4 S' | docker run --rm -i "$IMAGE")
-          printf '%s\n' "$result"
-          test "$result" = $'5.0\n20.0'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: calculator-jar
+          path: calculator-1.0.0.jar
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
 
   publish:
-    name: Push tested image to GHCR
-    needs: [build, test]
-    if: github.event_name != 'pull_request'
+    name: Publish tested image to GHCR
+    needs: build
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/hw-3')
     runs-on: ubuntu-latest
     permissions:
-      contents: read
       packages: write
-
+    outputs:
+      image: ${{ steps.push.outputs.image }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -119,33 +217,68 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Push image
+      - name: Push image and record its digest
+        id: push
         env:
           IMAGE: ${{ needs.build.outputs.image }}
         run: |
           docker load --input calculator-image.tar
-          docker push "$IMAGE"
+          docker push "$IMAGE" | tee ghcr.log
+          digest=$(awk '/digest: sha256:/ {print $3}' ghcr.log)
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          echo "image=${IMAGE%:*}@$digest" >> "$GITHUB_OUTPUT"
+          printf 'Image tag: `%s`\n\nDigest: `%s`\n' "$IMAGE" "$digest" >> "$GITHUB_STEP_SUMMARY"
 
-  verify-published:
-    name: Pull and run image from GHCR
-    needs: [build, publish]
+  deploy:
+    name: Deploy and verify on Linux server
+    environment: deploy
+    needs: publish
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       packages: read
-
+    concurrency:
+      group: calculator-deployment
+      cancel-in-progress: false
     steps:
-      - uses: docker/login-action@v3
+      - uses: actions/checkout@v4
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          persist-credentials: false
 
-      - name: Check published image
-        env:
-          IMAGE: ${{ needs.build.outputs.image }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Ansible
         run: |
-          docker pull "$IMAGE"
-          result=$(printf '%s\n' '2 + 3 * 4 S' | docker run --rm -i "$IMAGE")
-          printf '%s\n' "$result"
-          test "$result" = $'5.0\n20.0'
+          python -m pip install 'ansible-core~=2.19.0'
+          ansible-galaxy collection install -r deploy/requirements.yml
+          ansible-playbook -i deploy/inventory.yml deploy/calculator.yml --syntax-check
+
+      - name: Apply playbook twice and check idempotency
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_IMAGE: ${{ needs.publish.outputs.image }}
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ANSIBLE_NOCOLOR: '1'
+          ANSIBLE_HOST_KEY_CHECKING: 'True'
+        run: |
+          : "${DEPLOY_HOST:?Configure DEPLOY_HOST}" "${DEPLOY_USER:?Configure DEPLOY_USER}"
+          : "${DEPLOY_SSH_KEY:?Configure DEPLOY_SSH_KEY}" "${DEPLOY_KNOWN_HOSTS:?Configure DEPLOY_KNOWN_HOSTS}"
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf "$ssh_dir"' EXIT
+          umask 077
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          unset DEPLOY_SSH_KEY DEPLOY_KNOWN_HOSTS
+          export ANSIBLE_SSH_COMMON_ARGS="-o UserKnownHostsFile=$ssh_dir/known_hosts -o GlobalKnownHostsFile=/dev/null -o HostKeyAlias=calculator-server -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes"
+          playbook=(ansible-playbook -i deploy/inventory.yml deploy/calculator.yml --private-key "$ssh_dir/key")
+          "${playbook[@]}"
+          "${playbook[@]}" | tee "$ssh_dir/second-deploy.log"
+          grep -E '^calculator[[:space:]]+:[[:space:]]+ok=[0-9]+[[:space:]]+changed=0[[:space:]].*failed=0' "$ssh_dir/second-deploy.log"
+          printf 'Remote calculation: HTTP 200, results 5.0 and 20.0.\n\nSecond Ansible run: changed=0.\n' >> "$GITHUB_STEP_SUMMARY"
