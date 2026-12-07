@@ -1,55 +1,39 @@
-# Консольный калькулятор
+# Калькулятор на Java 17
 
-Учебный проект на Java 17 с Maven и GitHub Actions.
+Калькулятор выполняет операции по порядку ввода. Команда `C` начинает новый расчёт, `S` завершает сеанс.
 
 ## Локальный запуск
 
 ```bash
-mvn clean package
+mvn package
 printf '%s\n' '2 + 3 * 4 S' | java -jar target/calculator-1.0.0.jar
 ```
 
-Сборка и запуск в Docker:
+Результат по шагам: `5.0` и `20.0`.
+
+## Docker и HTTP API
 
 ```bash
 docker build -t calculator:local .
-printf '%s\n' '2 + 3 * 4 S' | docker run --rm -i calculator:local
+bash tests/e2e/calculator.sh calculator:local
+docker run --rm -d -p 127.0.0.1:8080:8080 calculator:local --http
 ```
 
-Обе команды запуска выводят `5.0` и `20.0`. Калькулятор выполняет операции
-по порядку ввода. Команда `S` завершает программу. Для интерактивного режима
-используйте `docker run --rm -it calculator:local`.
-
-## GitHub Actions и GHCR
-
-[Пайплайн](.github/workflows/ci-cd.yml) запускается при push в любую ветку,
-при pull request в `master` и вручную из вкладки Actions.
-
-1. `build` собирает образ по многоэтапному Dockerfile и сохраняет его вместе с JAR как артефакты.
-2. `test` запускает JUnit-тесты и проверяет калькулятор в собранном контейнере.
-3. `publish` загружает проверенный образ в GitHub Container Registry. Тег образа равен полному SHA коммита.
-4. `verify-published` скачивает образ из GHCR на отдельном раннере и проверяет его запуск.
-
-На pull request выполняются сборка и тестирование. При push и ручном запуске
-публикация начинается после успешных тестов. Для GHCR используется встроенный
-`GITHUB_TOKEN`.
-
-## Запуск опубликованного образа
-
-Из лога успешной джобы `Pull and run image from GHCR` возьмите полный SHA коммита из тега образа.
-Если пакет приватный, сначала выполните `docker login ghcr.io` с учётной записью
-GitHub и токеном classic PAT с правом `read:packages` и доступом к пакету.
+Запрос к работающему контейнеру:
 
 ```bash
-read -r -p 'SHA коммита: ' SHA
-IMAGE="ghcr.io/lenchitskiy-yuliy/mifi-devops:$SHA"
-docker pull "$IMAGE"
-printf '%s\n' '2 + 3 * 4 S' | docker run --rm -i "$IMAGE"
+curl --fail --data '2 + 3 * 4 S' http://127.0.0.1:8080/calculate
 ```
 
-Ожидаемый вывод:
+## CI/CD и деплой
 
-```text
-5.0
-20.0
-```
+[GitHub Actions](.github/workflows/ci-cd.yml) запускает проверки безопасности, JUnit, сборку образа и HTTP E2E. При push или ручном запуске на `master` и `hw-3` проверенный образ публикуется в `ghcr.io/lenchitskiy-yuliy/mifi-devops` с тегом SHA коммита. [Ansible](deploy/calculator.yml) разворачивает его по digest и проверяет расчёт на сервере.
+
+Для деплоя нужны SSH на порту 22, Docker Engine с CLI, Python 3 с пакетом `requests` и свободный порт `127.0.0.1:8080`. У SSH-пользователя должен быть доступ к Docker.
+
+| GitHub Actions Secret | Значение |
+| --- | --- |
+| `DEPLOY_HOST` | Адрес сервера |
+| `DEPLOY_USER` | Имя SSH-пользователя |
+| `DEPLOY_SSH_KEY` | Приватный ключ CI. Публичный ключ добавляется в `~/.ssh/authorized_keys` пользователя |
+| `DEPLOY_KNOWN_HOSTS` | Строка `calculator-server <тип ключа> <публичный ключ хоста>`, полученная на сервере |

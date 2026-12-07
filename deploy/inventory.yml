@@ -1,0 +1,8 @@
+---
+all:
+  children:
+    servers:
+      hosts:
+        calculator:
+          ansible_host: "{{ lookup('ansible.builtin.env', 'DEPLOY_HOST') }}"
+          ansible_user: "{{ lookup('ansible.builtin.env', 'DEPLOY_USER') }}"
